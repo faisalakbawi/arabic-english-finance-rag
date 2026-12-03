@@ -1,0 +1,8 @@
+fastapi>=0.110
+uvicorn>=0.29
+numpy>=1.26
+rank-bm25>=0.2.2
+sentence-transformers>=3.0
+torch
+httpx
+pytest
