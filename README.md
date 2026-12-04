@@ -61,11 +61,30 @@ I fine-tuned multilingual-e5-small with MultipleNegativesRankingLoss on 4,000 we
 
 **Fine-tuning made dense retrieval worse**, so the service uses the base model. Likely reasons (not tested): the pseudo queries (titles, headlines) do not look like real questions; and to fit in 2 GB of RAM I had to freeze the word embeddings and the lower 6 transformer layers, use batch size 8 (few in-batch negatives), and resume the run 4 times, which restarts the optimizer and learning-rate schedule each time. Code: `src/finetune.py` (a manual training loop, because `SentenceTransformer.fit` needs the `datasets` package).
 
+## Round 2: hard negatives (also a negative result)
+
+Round 1 left two problems: recall was too close to the ceiling to separate the methods, and the fine-tune used only random in-batch negatives. Round 2 fixes the metric and tests the standard fix, explicit hard negatives.
+
+**A harder metric.** For each of the 106 eval questions I mined the passages the base hybrid retriever confused with the gold one (top-20 hybrid hits, gold removed, 10 kept: `eval/hard_negatives.jsonl`). `hn@1` is how often the gold passage scores above all 10 of its hard negatives; `hn MRR` is the MRR over that candidate set. On this metric the methods finally separate: dense base 0.604 vs BM25 0.472, where recall@10 had them at 0.972 vs 0.971.
+
+**Hard-negative fine-tuning.** `src/mine_hardneg.py` mined training negatives the same way: 2,500 pseudo-queries (same recipe as round 1, train documents only) with 4 dense hard negatives each (dense top-20 over train chunks only; same-document chunks excluded, so near-duplicates are never used as negatives). `src/finetune_hn.py` trains with InfoNCE over [positive + 4 negatives], same frozen-layer setup as round 1, batch 4 (batch 8 ran out of RAM).
+
+| Model | Dense hn@1 | Dense hn MRR | Dense Recall@5 | Dense Recall@10 | Dense MRR@10 |
+|---|---|---|---|---|---|
+| Base e5-small | **0.604** | **0.758** | **0.953** | **0.972** | **0.751** |
+| Round 1 (in-batch negatives) | 0.528 | 0.702 | 0.896 | 0.915 | 0.667 |
+| Round 2, early (100 of 625 steps) | 0.509 | 0.700 | not measured | not measured | not measured |
+| Round 2, full (hard negatives) | 0.396 | 0.598 | 0.783 | 0.849 | 0.530 |
+
+(BM25 hn@1 = 0.472, hn MRR = 0.704; BM25 does not change with embedding training. The early checkpoint was scored by encoding the candidates directly, `src/hn_eval_direct.py`, so the corpus was not re-embedded for it and its standard metrics are missing. Raw numbers: `results/hn_*.json`, `results/finetuned_hn.json`.)
+
+**Hard negatives made it worse, and more training makes it monotonically worse**: hn@1 falls 0.604 -> 0.509 (100 steps) -> 0.396 (625 steps), and the training loss ends near 0.1, meaning the model fully fits the 2,500 pseudo-queries. My read: the bottleneck is the pseudo-queries (titles and headlines), not the negatives. The model learns to tell its training pairs apart while drifting away from what real questions look like, and with the embedding matrix and the lower 6 layers frozen there is little capacity to recover. The service still uses the base model. Hard-negative mining is still useful here: as an evaluation tool (`src/hn_eval.py`), which is the part of this round that worked.
+
 ## What failed or is missing
 
 - Arabic Wikipedia not collected (index never ready), see above.
 - The cross-encoder reranker (`cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`) was implemented (`src/retrieval.py`) but gets OOM-killed on this 2 GB machine during evaluation, so there is **no reranker result**.
-- Fine-tuning hurt (above). No larger-scale fine-tuning was attempted.
+- Fine-tuning hurt (above). Round 2 with explicit mined hard negatives hurt more, monotonically with training length (above).
 - Corpus coverage is thin on crypto: for example there is no Bitcoin or stablecoin article in the Wikipedia sample, so such queries return loosely related pages. The collector was search-based, not a full crawl.
 - No generated answers, no answer-quality evaluation, only retrieval metrics.
 - The Docker image and compose file were written but **not built or run** in my environment (no Docker available). The app itself was run with uvicorn and tested (5 tests, `pytest`).
